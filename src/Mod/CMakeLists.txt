@@ -26,6 +26,10 @@ if(BUILD_FEM)
     add_subdirectory(Fem)
 endif(BUILD_FEM)
 
+if(BUILD_GUI)
+    add_subdirectory(FreeCADMCP)
+endif()
+
 if(BUILD_HELP)
   add_subdirectory(Help)
 endif(BUILD_HELP)

@@ -135,7 +135,12 @@ def InitApplications():
     # Search for additional modules in the home directory
     if os.path.isdir(HomeMod):
         HomeMods = os.listdir(HomeMod)
-        for i in HomeMods: ModDict[i.lower()] = os.path.join(HomeMod,i)
+        for i in HomeMods:
+            key = i.lower()
+            # Ai-CAD ships its MCP module as part of the app revision.
+            if key == "freecadmcp" and key in ModDict:
+                continue
+            ModDict[key] = os.path.join(HomeMod, i)
     elif os.path.isdir(os.path.join(os.path.expanduser("~"),".FreeCAD","Mod")):
         # Check if old location exists
         Wrn ("User path has changed to " + FreeCAD.getUserAppDataDir() + ". Please move user modules and macros\n")

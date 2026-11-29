@@ -1,3 +1,9 @@
+# Ai-CAD
+
+Ai-CAD combines FreeCAD and [FreeCAD Embedded MCP](extras/freecad-mcp) in one source tree. GUI builds include the MCP workbench, so manual edits and AI Hub tool calls can work on the same native FreeCAD document. The server runs locally on port 9876 when enabled.
+
+On macOS, **Update & Rebuild** in AI Hub builds the `Gaste/aihub-cad` branch from `EduardoGastelum/Ai-CAD` in a separate checkout and installs `~/Applications/Ai-CAD.app` after validation. To build and verify a bundle without installing it, run `tools/update-ai-cad-macos.sh --build-only`.
+
 <a href="https://freecad.org"><img src="/src/Gui/Icons/freecad.svg" height="100px" width="100px"></a>
 
 ### Your own 3D Parametric Modeler

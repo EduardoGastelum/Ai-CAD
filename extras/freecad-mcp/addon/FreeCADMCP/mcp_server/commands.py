@@ -1,0 +1,861 @@
+"""Native workbench commands for the embedded MCP v2 add-on.
+
+Three commands with native icons: one lifecycle toggle
+(:class:`ToggleMCPServerCommand`) whose text, icon and availability change
+with the confirmed server state, the :class:`ConnectionDetailsCommand`
+dialog, and the :class:`MCPSettingsCommand` dialog. One GUI-thread
+:class:`McpUiController` owns the permanent status indicator, refreshes the
+toggle action from the shared pure mapping, and its button opens only
+Connection Details. Start and stop show transient status-bar messages plus
+detailed Report-view output, and failures surface through native warning
+dialogs for user-triggered actions. Tokens never appear in status
+snapshots, the settings dialog, tooltips or logs.
+"""
+
+import os
+import secrets
+import socket
+
+import FreeCAD
+import FreeCADGui
+from PySide import QtCore, QtGui, QtWidgets
+
+from mcp_server import server as mcp_server_module
+from mcp_server.ip_parse import validate_allowed_ips
+from mcp_server.settings import SettingsError, load_settings, save_settings
+
+_TOGGLE_COMMAND = "Toggle_MCP_Server"
+_DETAILS_COMMAND = "Connection_Details"
+_SETTINGS_COMMAND = "MCP_Settings"
+
+_STATUSBAR_MESSAGE_MS = 5000
+
+_ICONS_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "Resources", "icons")
+)
+
+
+def _icon_path(name: str) -> str:
+    """Return the path of a bundled icon file by name."""
+    return os.path.join(_ICONS_DIR, name)
+
+
+def _tr(text: str) -> str:
+    """Translate with the add-on's Qt translation context."""
+    return QtWidgets.QApplication.translate("FreeCADMCP", text)
+
+
+def _main_window():
+    """Return the main window, or ``None`` when it is unavailable."""
+    try:
+        return FreeCADGui.getMainWindow()
+    except Exception:
+        return None
+
+
+def _show_status_bar(message: str) -> None:
+    """Transient native status-bar message (Report view keeps the detail)."""
+
+    window = _main_window()
+    if window is not None:
+        try:
+            window.statusBar().showMessage(message, _STATUSBAR_MESSAGE_MS)
+            return
+        except Exception:
+            pass
+    FreeCAD.Console.PrintMessage(f"[MCP] {message}\n")
+
+
+def _report_message(message: str) -> None:
+    """Print an informational message to FreeCAD's Report view."""
+    FreeCAD.Console.PrintMessage(f"{message}\n")
+
+
+def _report_error(message: str) -> None:
+    """Print an error message to FreeCAD's Report view."""
+    FreeCAD.Console.PrintError(f"{message}\n")
+
+
+def _warn(message: str) -> None:
+    """Show a modal native warning dialog owned by the main window."""
+    window = _main_window()
+    QtWidgets.QMessageBox.warning(window, "FreeCAD MCP", message)
+
+
+def _indicator_state(status: dict) -> dict:
+    """Pure mapping from one server status to indicator and action state.
+
+    Shared by the controller and the toggle command so both can never
+    disagree. Start is available only for a fully stopped server with
+    zero retained operations; Stop only while running; both are
+    unavailable during starting and draining, and the action copy always
+    matches the confirmed server state.
+    """
+
+    state = status.get("state")
+    pending = int(status.get("pendingOperations") or 0)
+    gui = status.get("gui") or {}
+    connection = status.get("connection") or {}
+    remote = bool(connection.get("remote_enabled"))
+    if state == "running":
+        if gui.get("state") == "stuck":
+            text = "MCP: Running — GUI blocked"
+        elif remote:
+            text = "MCP: Running (Network enabled)"
+        else:
+            text = "MCP: Running (Local only)"
+    elif state == "starting":
+        text = "MCP: Starting"
+    elif state == "draining":
+        text = f"MCP: Stopping ({pending} operations)"
+    elif state == "stopped":
+        text = "MCP: Stopped"
+    else:
+        text = "MCP: State unknown"
+    if state == "running":
+        action_text = "Stop MCP Server"
+        action_tooltip = "Stop the embedded MCP server"
+        action_icon = "mcp-stop.svg"
+    elif state == "starting":
+        action_text = "Starting MCP Server…"
+        action_tooltip = "The MCP server is starting; wait for it to finish"
+        action_icon = "mcp-start.svg"
+    elif state == "draining":
+        action_text = "Stopping MCP Server…"
+        action_tooltip = f"MCP is stopping ({pending} operations still active)"
+        action_icon = "mcp-stop.svg"
+    elif state == "stopped":
+        action_text = "Start MCP Server"
+        action_tooltip = "Start the embedded MCP server"
+        action_icon = "mcp-start.svg"
+        if pending:
+            action_tooltip = f"Waiting for {pending} retained operations to finish"
+    else:
+        action_text = "MCP Server State Unknown"
+        action_tooltip = "The MCP server state cannot be determined"
+        action_icon = "mcp-workbench.svg"
+    start_enabled = state == "stopped" and pending == 0
+    stop_enabled = state == "running"
+    return {
+        "text": text,
+        "start_enabled": start_enabled,
+        "stop_enabled": stop_enabled,
+        "action_text": action_text,
+        "action_tooltip": action_tooltip,
+        "action_icon": action_icon,
+        "action_enabled": start_enabled or stop_enabled,
+    }
+
+
+def _restart_required(saved: dict | None, status: dict) -> list[str]:
+    """Return the saved connection settings a restart must still apply.
+
+    Only bind-time transport values qualify (network mode, allowed IPs,
+    port): scripting, path containment and recovery settings are applied
+    to a running server as soon as they are saved.
+    """
+
+    if saved is None:
+        return []
+    connection = status.get("connection") or {}
+    active = status.get("state") in ("running", "starting", "draining")
+    if not active:
+        return []
+    pending: list[str] = []
+    if bool(saved.get("remote_enabled", False)) != bool(connection.get("remote_enabled")):
+        pending.append("network access")
+    if str(saved.get("allowed_ips", "")) != str(connection.get("allowed_ips", "")):
+        pending.append("allowed IPs")
+    if saved.get("port") != connection.get("configured_port"):
+        pending.append("port")
+    return pending
+
+
+class McpUiController(QtCore.QObject):
+    """Single GUI-thread owner of the status indicator and action state.
+
+    Polls only actual server state every 500 ms; failures already have
+    their own native dialog/status message, so no error state is cached
+    here. The indicator button opens Connection Details. Saved settings
+    are loaded on initialization, after a successful settings save and
+    when Connection Details opens — never in the timer.
+    """
+
+    def __init__(self, parent=None):
+        """Load settings, build the indicator and start the poll timer."""
+        super().__init__(parent)
+        self._settings = self._load_settings()
+        self._toggle_action = None
+        self._toggle_icon = None
+        self._button = self._build_indicator()
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start()
+        # Paint the indicator immediately instead of waiting one tick.
+        self.refresh()
+
+    # -- settings ---------------------------------------------------------
+
+    @staticmethod
+    def _load_settings():
+        """Return the saved settings, or ``None`` when they fail to load."""
+        try:
+            return load_settings()
+        except SettingsError:
+            return None
+
+    def settings_changed(self) -> None:
+        """Re-read saved settings (after a successful settings save)."""
+
+        self._settings = self._load_settings()
+        self.refresh()
+
+    # -- indicator ---------------------------------------------------------
+
+    def _build_indicator(self):
+        """Build the permanent indicator button; ``None`` without a window."""
+        window = _main_window()
+        if window is None:
+            return None
+        button = QtWidgets.QToolButton(window.statusBar())
+        button.setObjectName("FreeCAD MCP Status")
+        button.setAutoRaise(True)
+        button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        button.setAccessibleName("FreeCAD MCP server status")
+        button.setIcon(QtGui.QIcon(_icon_path("mcp-workbench.svg")))
+        button.clicked.connect(self._open_connection_details)
+        window.statusBar().addPermanentWidget(button)
+        return button
+
+    def _open_connection_details(self):
+        """Open Connection Details through the registered command."""
+        # Invoke the existing command so the dialog works even before the
+        # workbench has registered anything special for the button.
+        try:
+            FreeCADGui.runCommand(_DETAILS_COMMAND)
+        except Exception:
+            ConnectionDetailsCommand().Activated()
+
+    def _tooltip(self, status: dict) -> str:
+        """Build the indicator tooltip from one server status snapshot."""
+        connection = status.get("connection") or {}
+        gui = status.get("gui") or {}
+        remote = bool(connection.get("remote_enabled"))
+        # The bind address is informational; only the endpoint must be usable.
+        bind_address = "0.0.0.0" if remote else "127.0.0.1"
+        # The tooltip shares the dialog's endpoint mapping.
+        endpoint = _display_endpoint(status)[0]
+        lines = [
+            f"Endpoint: {endpoint or 'not listening'}",
+            f"Bind address: {bind_address}",
+            f"Access: {'Network enabled' if remote else 'Local only'}",
+            f"Dispatch health: {gui.get('state', 'unknown')}",
+            f"Pending operations: {int(status.get('pendingOperations') or 0)}",
+        ]
+        if _restart_required(self._settings, status):
+            lines.append("Restart required to apply saved connection settings")
+        return "\n".join(lines)
+
+    # -- refresh -------------------------------------------------------------
+
+    def refresh(self) -> None:
+        """One bounded pass: poll state, then sync indicator and action.
+
+        QAction handles are resolved fresh every pass (no caching of
+        destroyed widgets); the toggle action's text, icon, tooltip and
+        availability are re-derived from the pure mapping every time.
+        """
+
+        status = mcp_server_module.server_status()
+        state_map = _indicator_state(status)
+        if self._button is not None:
+            self._button.setText(state_map["text"])
+            self._button.setToolTip(self._tooltip(status))
+        window = _main_window()
+        if window is None:
+            return
+        for action in window.findChildren(QtGui.QAction):
+            if action.objectName() != _TOGGLE_COMMAND:
+                continue
+            if action is not self._toggle_action:
+                # A rebuilt action starts from the GetResources defaults.
+                self._toggle_action = action
+                self._toggle_icon = None
+            if action.text() != state_map["action_text"]:
+                action.setText(state_map["action_text"])
+            if state_map["action_icon"] != self._toggle_icon:
+                action.setIcon(QtGui.QIcon(_icon_path(state_map["action_icon"])))
+                self._toggle_icon = state_map["action_icon"]
+            if action.toolTip() != state_map["action_tooltip"]:
+                action.setToolTip(state_map["action_tooltip"])
+            if action.isEnabled() != state_map["action_enabled"]:
+                action.setEnabled(state_map["action_enabled"])
+
+    def shutdown(self) -> None:
+        """Stop polling; the indicator dies with its parent window."""
+
+        if self._timer is not None:
+            self._timer.stop()
+
+
+_controller = None
+
+
+def initialize_ui():
+    """Idempotently create the UI controller; ``None`` without a main window.
+
+    Called from the deferred startup callback before the auto-start check
+    and again from workbench Initialize after toolbar/menu construction.
+    """
+
+    global _controller
+    if _controller is not None:
+        return _controller
+    window = _main_window()
+    if window is None:
+        return None
+    try:
+        _controller = McpUiController(window)
+        application = QtCore.QCoreApplication.instance()
+        if application is not None:
+            application.aboutToQuit.connect(_controller.shutdown)
+    except Exception:
+        _controller = None
+        return None
+    return _controller
+
+
+def _controller_refresh():
+    """Refresh the controller if present; no-op without a main window."""
+    controller = initialize_ui()
+    if controller is not None:
+        controller.refresh()
+
+
+def _controller_settings_changed():
+    """Reload controller settings if present; no-op without a main window."""
+    controller = initialize_ui()
+    if controller is not None:
+        controller.settings_changed()
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle toggle.
+# ---------------------------------------------------------------------------
+
+
+class ToggleMCPServerCommand:
+    """One command for both directions: stop while running, start while fully stopped."""
+
+    def GetResources(self):
+        """Return the initial resources describing the stopped server state."""
+        # Initial resources describe the stopped state; the controller
+        # refresh rewrites text, icon, tooltip and availability from the
+        # confirmed server state.
+        return {
+            "MenuText": "Start MCP Server",
+            "ToolTip": "Start the embedded MCP server",
+            "Pixmap": _icon_path("mcp-start.svg"),
+        }
+
+    def Activated(self):
+        """Start or stop the server as the confirmed state allows."""
+        state_map = _indicator_state(mcp_server_module.server_status())
+        if state_map["stop_enabled"]:
+            self._stop()
+        elif state_map["start_enabled"]:
+            self._start()
+        else:
+            # The state moved between the last refresh and this click;
+            # report truth instead of forcing an invalid transition.
+            message = state_map["text"]
+            _show_status_bar(message)
+            _report_message(f"[MCP] No action taken: {message}")
+
+    def _start(self):
+        """Start the server and report the outcome natively."""
+        try:
+            status = mcp_server_module.start_server()
+        except (SettingsError, RuntimeError, OSError) as exc:
+            _report_error(f"[MCP] Start failed: {exc}")
+            _warn(f"Starting the MCP server failed:\n{exc}")
+            _controller_refresh()
+            return
+        state = status.get("state")
+        # The reported URL is the same copyable form the dialogs show.
+        endpoint = _display_endpoint(status)[0] or "not listening"
+        if state == "running":
+            _show_status_bar(f"MCP server running at {endpoint}")
+            _report_message(f"[MCP] Server started at {endpoint}")
+        else:
+            _show_status_bar(f"MCP server state: {state}")
+            _report_message(f"[MCP] Server start returned state {state}")
+        _controller_refresh()
+
+    def _stop(self):
+        """Request a server stop and report the draining or final state."""
+        try:
+            result = mcp_server_module.stop_server()
+        except (SettingsError, RuntimeError, OSError) as exc:
+            _report_error(f"[MCP] Stop failed: {exc}")
+            _warn(f"Stopping the MCP server failed:\n{exc}")
+            _controller_refresh()
+            return
+        state = result.get("state")
+        pending = int(result.get("pendingOperations") or 0)
+        if state == "draining" and pending:
+            message = f"MCP is stopping; {pending} operations are still active."
+        elif state == "draining":
+            message = "MCP is stopping."
+        else:
+            message = "MCP server stopped."
+        _show_status_bar(message)
+        _report_message(
+            f"[MCP] Server stop requested (state: {state}, pending operations: {pending})"
+        )
+        _controller_refresh()
+
+    def IsActive(self):
+        """Enable the command only while a start or stop transition is valid."""
+        return _indicator_state(mcp_server_module.server_status())["action_enabled"]
+
+
+# ---------------------------------------------------------------------------
+# Connection Details.
+# ---------------------------------------------------------------------------
+
+
+def _network_host() -> str:
+    """Return this machine's primary IPv4 address, loopback on failure.
+
+    A UDP connect to a non-routable address selects the outbound
+    interface without sending a packet. A loopback or wildcard result is
+    unusable in a client URL, so it maps to 127.0.0.1.
+    """
+
+    # The probe socket is closed on every path, including connect failure.
+    probe = None
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("10.255.255.255", 1))
+        # getsockname() reports the local address selected by the route.
+        host = str(probe.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        if probe is not None:
+            probe.close()
+    if not host or host == "0.0.0.0" or host.startswith("127."):
+        return "127.0.0.1"
+    return host
+
+
+def _display_endpoint(status: dict) -> tuple[str | None, bool]:
+    """Return the user-facing endpoint URL and whether the server is listening.
+
+    The URL is ``None`` when no listening or configured port is known.
+    Network mode advertises this machine's network address with the
+    actual listening port, or the configured port otherwise. Local-only
+    mode keeps the loopback form. The dialog, tooltip and startup
+    messages share this mapping so they cannot disagree.
+    """
+
+    connection = status.get("connection") or {}
+    network_active = bool(connection.get("remote_enabled"))
+    actual_port = status.get("port")
+    configured_port = connection.get("configured_port")
+    running = status.get("state") in ("running", "starting", "draining")
+    # A running server reports its bound port; otherwise the configured port is next.
+    listening = bool(running and actual_port)
+    if network_active:
+        port = actual_port if listening else configured_port
+        endpoint = f"http://{_network_host()}:{port}/mcp" if port else None
+        return endpoint, listening
+    if listening:
+        endpoint = str(status.get("endpoint") or f"http://127.0.0.1:{actual_port}/mcp")
+        return endpoint, True
+    endpoint = f"http://127.0.0.1:{configured_port}/mcp" if configured_port else None
+    return endpoint, False
+
+
+def _connection_details(status: dict, saved: dict | None) -> dict:
+    """Pure rows model for the Connection Details dialog.
+
+    In network mode the copyable endpoint is this machine's network
+    address with the actual or configured port. In local-only mode the
+    endpoint stays loopback. The wildcard address is only ever shown as
+    the bind address. Tokens are NOT part of the model — the dialog
+    handles them separately and they never reach status snapshots or
+    tooltips.
+    """
+
+    state = status.get("state")
+    connection = status.get("connection") or {}
+    network_active = bool(connection.get("remote_enabled"))
+    configured_port = connection.get("configured_port")
+    # The shared mapping resolves listening state, port precedence and host.
+    endpoint, listening = _display_endpoint(status)
+    mode = "Network enabled" if network_active else "Local only"
+    return {
+        "state": state or "stopped",
+        "mode": mode,
+        "bind_address": "0.0.0.0" if network_active else "127.0.0.1",
+        "allowed_ips": str(connection.get("allowed_ips", "") or "(any host - open)"),
+        "endpoint": endpoint,
+        "listening": listening,
+        "endpoint_copyable": bool(listening or configured_port),
+        "configured_port": configured_port,
+        "restart_required": _restart_required(saved, status),
+    }
+
+
+class ConnectionDetailsCommand:
+    """Dialog reporting connection state, endpoint and the bearer token."""
+
+    def GetResources(self):
+        """Return the menu text, tooltip and icon for this command."""
+        return {
+            "MenuText": "Connection Details…",
+            "ToolTip": (
+                "Show the MCP endpoint, access mode and bearer token for connecting clients."
+            ),
+            "Pixmap": _icon_path("mcp-connection.svg"),
+        }
+
+    def Activated(self):
+        """Show the details dialog with freshly loaded saved settings.
+
+        A running network server's live token takes precedence over the
+        saved file's value.
+        """
+        # Saved settings are re-loaded every time the dialog opens, so
+        # external file changes are reflected without a watcher.
+        try:
+            settings = load_settings()
+        except SettingsError as exc:
+            _report_error(f"[MCP] Cannot load settings: {exc}")
+            _warn(f"Loading the saved settings failed:\n{exc}")
+            return
+        saved = settings
+
+        status = mcp_server_module.server_status()
+        # The ACTIVE server's settings hold the running token; it is used
+        # only inside this dialog and never enters status snapshots.
+        active_server = mcp_server_module.get_server()
+        active_settings = dict(active_server.settings) if active_server is not None else None
+        local_only = not bool((status.get("connection") or {}).get("remote_enabled"))
+        if active_settings is not None and not local_only and status.get("running"):
+            token = str(active_settings.get("token") or "")
+        else:
+            token = str(settings.get("token") or "")
+
+        model = _connection_details(status, saved)
+
+        parent = _main_window()
+        dialog = QtWidgets.QDialog(parent)
+        dialog.setWindowTitle(_tr("FreeCAD MCP — Connection Details"))
+        dialog.setMinimumWidth(480)
+
+        endpoint_field = QtWidgets.QLineEdit(model["endpoint"] or "", dialog)
+        endpoint_field.setReadOnly(True)
+        if not model["endpoint"]:
+            endpoint_field.setPlaceholderText("Configured endpoint (not listening)")
+
+        bind_field = QtWidgets.QLineEdit(model["bind_address"], dialog)
+        bind_field.setReadOnly(True)
+        mode_field = QtWidgets.QLineEdit(model["mode"], dialog)
+        mode_field.setReadOnly(True)
+        state_field = QtWidgets.QLineEdit(str(model["state"]), dialog)
+        state_field.setReadOnly(True)
+        allowed_field = QtWidgets.QLineEdit(model["allowed_ips"], dialog)
+        allowed_field.setReadOnly(True)
+
+        token_field = QtWidgets.QLineEdit(dialog)
+        token_field.setReadOnly(True)
+        token_field.setEchoMode(QtWidgets.QLineEdit.Password)
+        if local_only:
+            token_field.setText(_tr("(not required - Local only)"))
+        else:
+            token_field.setText(token)
+
+        reveal = QtWidgets.QCheckBox(_tr("Reveal"), dialog)
+        reveal.setChecked(False)
+
+        def _set_reveal(checked: bool) -> None:
+            """Show the token in plain text only while Reveal is checked."""
+            token_field.setEchoMode(
+                QtWidgets.QLineEdit.Normal if checked else QtWidgets.QLineEdit.Password
+            )
+
+        reveal.toggled.connect(_set_reveal)
+
+        copy_endpoint = QtWidgets.QPushButton(_tr("Copy Endpoint"), dialog)
+        copy_endpoint.setEnabled(bool(model["endpoint_copyable"] and model["endpoint"]))
+
+        def _copy_endpoint():
+            """Copy the endpoint field to the clipboard and confirm."""
+            QtWidgets.QApplication.clipboard().setText(endpoint_field.text())
+            copy_endpoint.setText(_tr("Copied"))
+
+        copy_endpoint.clicked.connect(_copy_endpoint)
+
+        copy_token = QtWidgets.QPushButton(_tr("Copy Token"), dialog)
+        copy_token.setEnabled(bool(token) and not local_only)
+
+        def _copy_token():
+            """Copy the token field to the clipboard and confirm."""
+            QtWidgets.QApplication.clipboard().setText(token_field.text())
+            copy_token.setText(_tr("Copied"))
+
+        copy_token.clicked.connect(_copy_token)
+
+        restart_note = QtWidgets.QLabel(dialog)
+        if model["restart_required"]:
+            restart_note.setText(_tr("Restart required to apply saved connection settings."))
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+
+        layout = QtWidgets.QFormLayout(dialog)
+        layout.addRow(_tr("State:"), state_field)
+        layout.addRow(_tr("Access:"), mode_field)
+        layout.addRow(_tr("Endpoint:"), endpoint_field)
+        layout.addRow(_tr("Bind address:"), bind_field)
+        layout.addRow(_tr("Allowed IPs:"), allowed_field)
+        layout.addRow(_tr("Token:"), token_field)
+        layout.addRow("", reveal)
+        buttons_row = QtWidgets.QHBoxLayout()
+        buttons_row.addWidget(copy_endpoint)
+        buttons_row.addWidget(copy_token)
+        buttons_row.addStretch(1)
+        layout.addRow(buttons_row)
+        if model["restart_required"]:
+            layout.addRow(restart_note)
+        layout.addRow(buttons)
+
+        # Keyboard tab order follows the form.
+        QtWidgets.QWidget.setTabOrder(endpoint_field, bind_field)
+        QtWidgets.QWidget.setTabOrder(bind_field, mode_field)
+        QtWidgets.QWidget.setTabOrder(mode_field, state_field)
+        QtWidgets.QWidget.setTabOrder(state_field, allowed_field)
+        QtWidgets.QWidget.setTabOrder(allowed_field, token_field)
+        QtWidgets.QWidget.setTabOrder(token_field, reveal)
+        QtWidgets.QWidget.setTabOrder(reveal, copy_endpoint)
+        QtWidgets.QWidget.setTabOrder(copy_endpoint, copy_token)
+
+        dialog.exec()
+
+
+# ---------------------------------------------------------------------------
+# Settings.
+# ---------------------------------------------------------------------------
+
+
+class MCPSettingsCommand:
+    """Dialog for editing and persisting the embedded MCP server settings."""
+
+    def GetResources(self):
+        """Return the menu text, tooltip and icon for this command."""
+        return {
+            "MenuText": "MCP Settings…",
+            "ToolTip": "Configure the MCP server port, auto-start, network "
+            "access, allowed IPs, allowed roots, recovery copies and "
+            "scripting.",
+            "Pixmap": _icon_path("mcp-workbench.svg"),
+        }
+
+    def Activated(self):
+        """Show the settings dialog, save valid edits and apply them."""
+        try:
+            settings = load_settings()
+        except SettingsError as exc:
+            _report_error(f"[MCP] Cannot load settings: {exc}")
+            _warn(f"Loading the saved settings failed:\n{exc}")
+            return
+
+        parent = _main_window()
+        dialog = QtWidgets.QDialog(parent)
+        dialog.setWindowTitle(_tr("FreeCAD MCP — Settings"))
+        dialog.setMinimumWidth(460)
+
+        port_field = QtWidgets.QSpinBox(dialog)
+        port_field.setRange(0, 65535)
+        port_field.setValue(int(settings.get("port") or 0))
+
+        auto_start = QtWidgets.QCheckBox(
+            _tr("Start the server automatically when FreeCAD launches"), dialog
+        )
+        auto_start.setChecked(bool(settings.get("auto_start", False)))
+
+        network = QtWidgets.QCheckBox(
+            _tr("Allow network connections (non-loopback clients)"), dialog
+        )
+        network.setChecked(bool(settings.get("remote_enabled", False)))
+        network_note = QtWidgets.QLabel(
+            _tr("Network clients must present the bearer token shown in Connection Details."),
+            dialog,
+        )
+        network_note.setWordWrap(True)
+        network_note.setIndent(20)
+
+        ips_field = QtWidgets.QLineEdit(str(settings.get("allowed_ips", "")), dialog)
+        ips_field.setPlaceholderText(
+            _tr("e.g. 192.168.1.0/24, 10.0.0.5 - empty allows any host (the token stays required)")
+        )
+        ips_error = QtWidgets.QLabel(dialog)
+        ips_error.setWordWrap(True)
+        ips_error.hide()
+
+        roots_field = QtWidgets.QPlainTextEdit(dialog)
+        roots_field.setPlaceholderText(_tr("One directory per line"))
+        roots_field.setPlainText("\n".join(str(root) for root in settings.get("allowed_roots", [])))
+        roots_error = QtWidgets.QLabel(dialog)
+        roots_error.setWordWrap(True)
+        roots_error.hide()
+
+        recovery_enabled = QtWidgets.QCheckBox(
+            _tr("Create recovery copies before expensive features"), dialog
+        )
+        recovery_enabled.setChecked(bool(settings.get("recovery_enabled", False)))
+        recovery_field = QtWidgets.QLineEdit(str(settings.get("recovery_directory", "")), dialog)
+        recovery_field.setPlaceholderText(_tr("Directory for recovery copies"))
+        recovery_error = QtWidgets.QLabel(dialog)
+        recovery_error.setWordWrap(True)
+        recovery_error.hide()
+
+        allow_scripts = QtWidgets.QCheckBox(
+            _tr("Enable unrestricted Python (full local privileges)"), dialog
+        )
+        allow_scripts.setChecked(bool(settings.get("allow_scripts", False)))
+
+        outcome = {}
+
+        def _set_error(label, message: str) -> None:
+            """Show a validation error on a label, hiding it when empty."""
+            label.setText(message)
+            label.setVisible(bool(message))
+
+        def _save() -> None:
+            """Validate the form, persist the settings and close on success."""
+            _set_error(ips_error, "")
+            _set_error(roots_error, "")
+            _set_error(recovery_error, "")
+            valid_ips, ip_errors = validate_allowed_ips(ips_field.text().strip())
+            if ip_errors:
+                _set_error(ips_error, "Allowed IPs: " + "; ".join(ip_errors))
+                return
+            roots = [line.strip() for line in roots_field.toPlainText().splitlines()]
+            roots = [line for line in roots if line]
+            if not roots:
+                _set_error(roots_error, "Allowed roots: add at least one directory.")
+                return
+            saved = dict(settings)
+            saved["port"] = port_field.value()
+            saved["auto_start"] = auto_start.isChecked()
+            saved["remote_enabled"] = network.isChecked()
+            saved["allowed_ips"] = ", ".join(valid_ips)
+            saved["allowed_roots"] = roots
+            saved["recovery_enabled"] = recovery_enabled.isChecked()
+            saved["recovery_directory"] = recovery_field.text().strip()
+            saved["allow_scripts"] = allow_scripts.isChecked()
+            if saved["recovery_enabled"] and not saved["recovery_directory"]:
+                _set_error(
+                    recovery_error,
+                    "Recovery: provide a directory or disable recovery copies.",
+                )
+                return
+            token_generated = False
+            if saved["remote_enabled"] and not saved.get("token"):
+                # save_settings rejects a missing token; generate one here
+                # instead. It is never shown in this dialog — clients read
+                # it from Connection Details.
+                saved["token"] = secrets.token_urlsafe(32)
+                token_generated = True
+            try:
+                save_settings(saved)
+            except SettingsError as exc:
+                _report_error(f"[MCP] Cannot save settings: {exc}")
+                _warn(f"Saving the settings failed:\n{exc}\nSettings are unchanged.")
+                return
+            outcome["saved"] = saved
+            outcome["token_generated"] = token_generated
+            dialog.accept()
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+            parent=dialog,
+        )
+        buttons.accepted.connect(_save)
+        buttons.rejected.connect(dialog.reject)
+
+        layout = QtWidgets.QFormLayout(dialog)
+        layout.addRow(_tr("Port:"), port_field)
+        layout.addRow("", auto_start)
+        layout.addRow("", network)
+        layout.addRow("", network_note)
+        layout.addRow(_tr("Allowed IPs:"), ips_field)
+        layout.addRow("", ips_error)
+        layout.addRow(_tr("Allowed roots:"), roots_field)
+        layout.addRow("", roots_error)
+        layout.addRow("", recovery_enabled)
+        layout.addRow(_tr("Recovery directory:"), recovery_field)
+        layout.addRow("", recovery_error)
+        layout.addRow("", allow_scripts)
+        layout.addRow(buttons)
+
+        # Keyboard tab order follows the form.
+        QtWidgets.QWidget.setTabOrder(port_field, auto_start)
+        QtWidgets.QWidget.setTabOrder(auto_start, network)
+        QtWidgets.QWidget.setTabOrder(network, ips_field)
+        QtWidgets.QWidget.setTabOrder(ips_field, roots_field)
+        QtWidgets.QWidget.setTabOrder(roots_field, recovery_enabled)
+        QtWidgets.QWidget.setTabOrder(recovery_enabled, recovery_field)
+        QtWidgets.QWidget.setTabOrder(recovery_field, allow_scripts)
+
+        dialog.exec()
+        if "saved" not in outcome:
+            return
+        saved = outcome["saved"]
+        _controller_settings_changed()
+        applied = mcp_server_module.apply_settings(saved)
+        _report_message(
+            "[MCP] Settings saved: port "
+            f"{saved['port']}; auto-start "
+            f"{'on' if saved['auto_start'] else 'off'}; network access "
+            f"{'enabled' if saved['remote_enabled'] else 'disabled (Local only)'}; "
+            f"allowed IPs {saved['allowed_ips'] or '(any host - open)'}; "
+            f"{len(saved['allowed_roots'])} allowed root(s)."
+        )
+        if outcome["token_generated"]:
+            _report_message(
+                "[MCP] A bearer token was generated for network access; "
+                "clients can view it in Connection Details."
+            )
+        if applied["applied"]:
+            _report_message("[MCP] Applied without restart: " + ", ".join(applied["applied"]) + ".")
+        pending = _restart_required(saved, mcp_server_module.server_status())
+        if pending:
+            _report_message("[MCP] Restart the MCP server to apply: " + ", ".join(pending) + ".")
+
+    def IsActive(self):
+        """Keep the settings command always available."""
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Registration.
+# ---------------------------------------------------------------------------
+
+_REGISTERED = False
+
+
+def register_commands() -> None:
+    """Register the three workbench commands with FreeCADGui exactly once."""
+    global _REGISTERED
+    if _REGISTERED:
+        return
+    FreeCADGui.addCommand(_TOGGLE_COMMAND, ToggleMCPServerCommand())
+    FreeCADGui.addCommand(_DETAILS_COMMAND, ConnectionDetailsCommand())
+    FreeCADGui.addCommand(_SETTINGS_COMMAND, MCPSettingsCommand())
+    _REGISTERED = True

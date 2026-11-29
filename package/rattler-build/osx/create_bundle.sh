@@ -4,6 +4,7 @@ set -e
 set -x
 
 conda_env="FreeCAD.app/Contents/Resources"
+app_only="${FREECAD_BUNDLE_APP_ONLY:-false}"
 
 mkdir -p ${conda_env}
 
@@ -15,13 +16,25 @@ find ${conda_env} -name \*.a -delete
 
 mv ${conda_env}/bin ${conda_env}/bin_tmp
 mkdir ${conda_env}/bin
-cp ${conda_env}/bin_tmp/freecad ${conda_env}/bin/
-cp ${conda_env}/bin_tmp/freecadcmd ${conda_env}/bin
+# Source installs can retain the capitalized executable names on case-sensitive volumes.
+for executable in freecad freecadcmd; do
+    source_path="${conda_env}/bin_tmp/${executable}"
+    if [[ "$app_only" == true && ! -x "$source_path" ]]; then
+        if [[ "$executable" == freecad ]]; then
+            source_path="${conda_env}/bin_tmp/FreeCAD"
+        else
+            source_path="${conda_env}/bin_tmp/FreeCADCmd"
+        fi
+    fi
+    cp "$source_path" "${conda_env}/bin/${executable}"
+done
 cp ${conda_env}/bin_tmp/ccx ${conda_env}/bin/
 cp ${conda_env}/bin_tmp/python ${conda_env}/bin/
 cp ${conda_env}/bin_tmp/pip ${conda_env}/bin/
 cp ${conda_env}/bin_tmp/pyside6-rcc ${conda_env}/bin/
-cp ${conda_env}/bin_tmp/gmsh ${conda_env}/bin/
+if [[ "$app_only" != true || -x "${conda_env}/bin_tmp/gmsh" ]]; then
+    cp ${conda_env}/bin_tmp/gmsh ${conda_env}/bin/
+fi
 cp ${conda_env}/bin_tmp/dot ${conda_env}/bin/
 cp ${conda_env}/bin_tmp/unflatten ${conda_env}/bin/
 rm -rf ${conda_env}/bin_tmp
@@ -59,8 +72,10 @@ cp Info.plist.template ${conda_env}/../Info.plist
 sed -i "s/FREECAD_VERSION/${BUILD_TAG}/" ${conda_env}/../Info.plist
 sed -i "s/APPLICATION_MENU_NAME/${application_menu_name}/" ${conda_env}/../Info.plist
 
-pixi list -e default > FreeCAD.app/Contents/packages.txt
-sed -i '1s/.*/\nLIST OF PACKAGES:/' FreeCAD.app/Contents/packages.txt
+if [[ "$app_only" != true ]]; then
+    pixi list -e default > FreeCAD.app/Contents/packages.txt
+    sed -i '1s/.*/\nLIST OF PACKAGES:/' FreeCAD.app/Contents/packages.txt
+fi
 
 echo "Running FreeCAD command-line smoke test..."
 if ! "${conda_env}/bin/freecadcmd" --safe-mode --version; then
@@ -69,8 +84,14 @@ if ! "${conda_env}/bin/freecadcmd" --safe-mode --version; then
 fi
 
 # copy the plugin into its final location
-cp -a ${conda_env}/Library ${conda_env}/..
-rm -rf ${conda_env}/Library
+if [[ "$app_only" != true || -d "${conda_env}/Library" ]]; then
+    cp -a ${conda_env}/Library ${conda_env}/..
+    rm -rf ${conda_env}/Library
+fi
+
+if [[ "$app_only" == true ]]; then
+    exit 0
+fi
 
 if [[ "${MACOS_SIGN_RELEASE}" == "true" ]]; then
     # create the signed dmg
