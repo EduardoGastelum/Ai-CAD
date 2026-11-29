@@ -124,6 +124,7 @@ printf '%s\n' "$revision" > "$bundled_app/Contents/Resources/ai-cad-revision"
 # Verify a relocated copy and its code signature before installing.
 prepared="$staging/$app_name"
 mv -- "$bundled_app" "$prepared"
+pixi run --locked python "$bundle_dir/scripts/relocate-ai-cad-macos.py" "$prefix" "$prepared"
 /usr/bin/plutil -lint "$prepared/Contents/Info.plist"
 /usr/bin/codesign --force --deep --sign - --timestamp=none "$prepared"
 /usr/bin/codesign --verify --deep --strict "$prepared"
