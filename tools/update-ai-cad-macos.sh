@@ -28,7 +28,8 @@ esac
 [[ "$(uname -s)" == Darwin ]] || fail 'This script requires macOS.'
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.pixi/bin"
 command -v pixi >/dev/null || fail 'Install Pixi with brew install pixi.'
-xcrun --find clang >/dev/null || fail 'Install Apple Command Line Tools with xcode-select --install.'
+cc=$(xcrun --find clang) || fail 'Install Apple Command Line Tools with xcode-select --install.'
+cxx=$(xcrun --find clang++) || fail 'Install Apple Command Line Tools with xcode-select --install.'
 
 repo=https://github.com/EduardoGastelum/Ai-CAD.git
 branch=Gaste/aihub-cad
@@ -78,7 +79,10 @@ revision="$(git rev-parse HEAD)"
 printf 'Building %s at %s\n' "$branch" "$revision"
 
 pixi run --locked initialize
+# Use the compiler paired with the installed macOS SDK.
 pixi run --locked cmake --preset conda-macos-release \
+    -DCMAKE_C_COMPILER="$cc" \
+    -DCMAKE_CXX_COMPILER="$cxx" \
     -DFREECAD_3DCONNEXION_SUPPORT=None \
     -DFREECAD_USE_EXTERNAL_FMT=OFF \
     -DENABLE_DEVELOPER_TESTS=OFF
@@ -104,7 +108,8 @@ bundle_dir="$staging/package/rattler-build"
 mkdir -p "$bundle_dir/.pixi/envs"
 ln -s "$prefix" "$bundle_dir/.pixi/envs/default"
 BUILD_TAG="$version" FREECAD_BUNDLE_APP_ONLY=true pixi run --locked /bin/bash -c \
-    'cd "$1" && exec /bin/bash create_bundle.sh' bash "$bundle_dir/osx"
+    'cd "$1" && CC="$2" CXX="$3" exec /bin/bash create_bundle.sh' \
+    bash "$bundle_dir/osx" "$cc" "$cxx"
 
 bundled_app="$bundle_dir/osx/FreeCAD.app"
 plist="$bundled_app/Contents/Info.plist"
